@@ -34,16 +34,8 @@ func BuildConsumerGroupConfig(conf *Config, initial int64, autoCommitEnable bool
 	if conf.ConsumerFetchMaxBytes > 0 {
 		kfk.Consumer.Fetch.Max = int32(conf.ConsumerFetchMaxBytes)
 	}
-	if err := configureSASL(kfk, conf); err != nil {
+	if err := configureAuthentication(kfk, conf); err != nil {
 		return nil, err
-	}
-	if conf.TLS.EnableTLS {
-		tls, err := newTLSConfig(conf.TLS.ClientCrt, conf.TLS.ClientKey, conf.TLS.CACrt, []byte(conf.TLS.ClientKeyPwd), conf.TLS.InsecureSkipVerify)
-		if err != nil {
-			return nil, err
-		}
-		kfk.Net.TLS.Config = tls
-		kfk.Net.TLS.Enable = true
 	}
 	return kfk, nil
 }
@@ -61,7 +53,7 @@ func BuildProducerConfig(conf Config) (*sarama.Config, error) {
 	kfk.Producer.Return.Successes = true
 	kfk.Producer.Return.Errors = true
 	kfk.Producer.Partitioner = sarama.NewHashPartitioner
-	if err := configureSASL(kfk, &conf); err != nil {
+	if err := configureAuthentication(kfk, &conf); err != nil {
 		return nil, err
 	}
 	switch strings.ToLower(conf.ProducerAck) {
@@ -84,15 +76,24 @@ func BuildProducerConfig(conf Config) (*sarama.Config, error) {
 	if conf.MaxMessageBytes > 0 {
 		kfk.Producer.MaxMessageBytes = conf.MaxMessageBytes
 	}
-	if conf.TLS.EnableTLS {
-		tls, err := newTLSConfig(conf.TLS.ClientCrt, conf.TLS.ClientKey, conf.TLS.CACrt, []byte(conf.TLS.ClientKeyPwd), conf.TLS.InsecureSkipVerify)
-		if err != nil {
-			return nil, err
-		}
-		kfk.Net.TLS.Config = tls
-		kfk.Net.TLS.Enable = true
-	}
 	return kfk, nil
+}
+
+func configureAuthentication(kfk *sarama.Config, conf *Config) error {
+	if err := configureSASL(kfk, conf); err != nil {
+		return err
+	}
+	if !conf.TLS.EnableTLS && !kfk.Net.TLS.Enable {
+		return nil
+	}
+
+	tlsConfig, err := newTLSConfig(conf.TLS.ClientCrt, conf.TLS.ClientKey, conf.TLS.CACrt, []byte(conf.TLS.ClientKeyPwd), conf.TLS.InsecureSkipVerify)
+	if err != nil {
+		return err
+	}
+	kfk.Net.TLS.Config = tlsConfig
+	kfk.Net.TLS.Enable = true
+	return nil
 }
 
 func configureSASL(kfk *sarama.Config, conf *Config) error {
@@ -114,6 +115,16 @@ func configureSASL(kfk *sarama.Config, conf *Config) error {
 			return errs.New("kafka SASL password is required").Wrap()
 		}
 		kfk.Net.SASL.SCRAMClientGeneratorFunc = newSCRAMClientGenerator(sarama.SASLMechanism(mechanism))
+	case saslMechanismAWSMSKIAM:
+		region := strings.TrimSpace(conf.AWSRegion)
+		if region == "" {
+			return errs.New("AWS region is required for kafka AWS MSK IAM authentication").Wrap()
+		}
+		kfk.Net.SASL.Enable = true
+		kfk.Net.SASL.Mechanism = sarama.SASLTypeOAuth
+		kfk.Net.SASL.TokenProvider = newMSKAccessTokenProvider(region)
+		kfk.Net.TLS.Enable = true
+		return nil
 	default:
 		return errs.New("unsupported kafka SASL mechanism", "mechanism", conf.SASLMechanism).Wrap()
 	}
@@ -146,6 +157,7 @@ type Config struct {
 	Username                  string    `yaml:"username"`
 	Password                  string    `yaml:"password"`
 	SASLMechanism             string    `yaml:"saslMechanism"`
+	AWSRegion                 string    `yaml:"awsRegion"`
 	ProducerAck               string    `yaml:"producerAck"`
 	CompressType              string    `yaml:"compressType"`
 	MaxMessageBytes           int       `yaml:"maxMessageBytes"`
