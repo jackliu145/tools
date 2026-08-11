@@ -1,6 +1,8 @@
 package kafka
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -240,5 +242,118 @@ func TestClientCreationErrorsDoNotExposePassword(t *testing.T) {
 				t.Fatalf("password leaked in error: %v", err)
 			}
 		})
+	}
+}
+
+func TestBuildConfigAWSMSKIAM(t *testing.T) {
+	builders := []struct {
+		name  string
+		build func(config Config) (*sarama.Config, error)
+	}{
+		{
+			name:  "producer",
+			build: BuildProducerConfig,
+		},
+		{
+			name: "consumer",
+			build: func(config Config) (*sarama.Config, error) {
+				return BuildConsumerGroupConfig(&config, sarama.OffsetNewest, false)
+			},
+		},
+	}
+
+	for _, builder := range builders {
+		t.Run(builder.name, func(t *testing.T) {
+			config, err := builder.build(Config{
+				SASLMechanism: "aws_msk_iam",
+				AWSRegion:     "us-east-1",
+				TLS: TLSConfig{
+					InsecureSkipVerify: true,
+				},
+			})
+			if err != nil {
+				t.Fatalf("build config failed: %v", err)
+			}
+			if !config.Net.SASL.Enable {
+				t.Fatal("SASL must be enabled")
+			}
+			if config.Net.SASL.Mechanism != sarama.SASLTypeOAuth {
+				t.Fatalf("unexpected SASL mechanism: %s", config.Net.SASL.Mechanism)
+			}
+			provider, ok := config.Net.SASL.TokenProvider.(*mskAccessTokenProvider)
+			if !ok {
+				t.Fatalf("unexpected token provider: %T", config.Net.SASL.TokenProvider)
+			}
+			if provider.region != "us-east-1" {
+				t.Fatalf("unexpected AWS region: %s", provider.region)
+			}
+			if !config.Net.TLS.Enable {
+				t.Fatal("TLS must be enabled")
+			}
+			if config.Net.TLS.Config == nil {
+				t.Fatal("TLS config is required")
+			}
+			if !config.Net.TLS.Config.InsecureSkipVerify {
+				t.Fatal("TLS options must be preserved")
+			}
+		})
+	}
+}
+
+func TestBuildConfigAWSMSKIAMRequiresRegion(t *testing.T) {
+	_, err := BuildProducerConfig(Config{SASLMechanism: "AWS_MSK_IAM"})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "AWS region is required") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestMSKAccessTokenProvider(t *testing.T) {
+	provider := &mskAccessTokenProvider{
+		region: "us-east-1",
+		generate: func(ctx context.Context, region string) (string, error) {
+			if ctx == nil {
+				t.Fatal("context is required")
+			}
+			if _, ok := ctx.Deadline(); !ok {
+				t.Fatal("context deadline is required")
+			}
+			if region != "us-east-1" {
+				t.Fatalf("unexpected AWS region: %s", region)
+			}
+			return "signed-token", nil
+		},
+	}
+
+	token, err := provider.Token()
+	if err != nil {
+		t.Fatalf("generate token failed: %v", err)
+	}
+	if token.Token != "signed-token" {
+		t.Fatalf("unexpected token: %s", token.Token)
+	}
+}
+
+func TestMSKAccessTokenProviderWrapsError(t *testing.T) {
+	const sensitiveMarker = "secret-access-key-must-not-leak"
+
+	provider := &mskAccessTokenProvider{
+		region: "us-east-1",
+		generate: func(context.Context, string) (string, error) {
+			return "", errors.New("signer failed: " + sensitiveMarker)
+		},
+	}
+
+	_, err := provider.Token()
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "generate AWS MSK IAM auth token failed") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(err.Error(), sensitiveMarker) {
+		t.Fatalf("credential leaked in error: %v", err)
 	}
 }
