@@ -7,11 +7,12 @@ import (
 )
 
 type multipartUploadID struct {
-	Type int    `json:"a,omitempty"`
-	ID   string `json:"b,omitempty"`
-	Key  string `json:"c,omitempty"`
-	Size int64  `json:"d,omitempty"`
-	Hash string `json:"e,omitempty"`
+	Type      int    `json:"a,omitempty"`
+	ID        string `json:"b,omitempty"`
+	Key       string `json:"c,omitempty"`
+	Size      int64  `json:"d,omitempty"`
+	Hash      string `json:"e,omitempty"`
+	TargetKey string `json:"f,omitempty"`
 }
 
 func newMultipartUploadID(id multipartUploadID) string {

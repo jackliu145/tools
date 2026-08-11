@@ -29,12 +29,33 @@ type Controller struct {
 	impl  s3.Interface
 }
 
+const maxUploadExtensionLength = 32
+
 func (c *Controller) Engine() string {
 	return c.impl.Engine()
 }
 
 func (c *Controller) HashPath(md5 string) string {
 	return path.Join(hashPath, md5)
+}
+
+func normalizeUploadExtension(extension string) (string, error) {
+	if extension == "" {
+		return "", nil
+	}
+	extension = strings.ToLower(extension)
+	if !strings.HasPrefix(extension, ".") {
+		extension = "." + extension
+	}
+	if len(extension) > maxUploadExtensionLength || extension == "." || strings.Contains(extension, "..") || strings.ContainsAny(extension, `/\\`) {
+		return "", errs.ErrArgs.WrapMsg("invalid upload extension", "extension", extension)
+	}
+	for _, char := range extension[1:] {
+		if (char < 'a' || char > 'z') && (char < '0' || char > '9') && char != '-' && char != '_' && char != '.' {
+			return "", errs.ErrArgs.WrapMsg("invalid upload extension", "extension", extension)
+		}
+	}
+	return extension, nil
 }
 
 func (c *Controller) NowPath() string {
@@ -71,11 +92,14 @@ func (c *Controller) GetHashObject(ctx context.Context, hash string) (*s3.Object
 }
 
 func (c *Controller) InitiateUpload(ctx context.Context, hash string, size int64, expire time.Duration, maxParts int) (*InitiateUploadResult, error) {
-    return c.InitiateUploadContentType(ctx, hash, size, expire, maxParts, "")
+	return c.InitiateUploadContentType(ctx, hash, size, expire, maxParts, "")
 }
 
-
 func (c *Controller) InitiateUploadContentType(ctx context.Context, hash string, size int64, expire time.Duration, maxParts int, contentType string) (*InitiateUploadResult, error) {
+	return c.InitiateUploadContentTypeWithExtension(ctx, hash, size, expire, maxParts, contentType, "")
+}
+
+func (c *Controller) InitiateUploadContentTypeWithExtension(ctx context.Context, hash string, size int64, expire time.Duration, maxParts int, contentType string, extension string) (*InitiateUploadResult, error) {
 	defer log.ZDebug(ctx, "return")
 	if size < 0 {
 		return nil, errors.New("invalid size")
@@ -85,6 +109,11 @@ func (c *Controller) InitiateUploadContentType(ctx context.Context, hash string,
 	} else if len(hashBytes) != md5.Size {
 		return nil, errors.New("invalid md5")
 	}
+	normalizedExtension, err := normalizeUploadExtension(extension)
+	if err != nil {
+		return nil, err
+	}
+	targetKey := c.HashPath(hash) + normalizedExtension
 	partSize, err := c.impl.PartSize(ctx, size)
 	if err != nil {
 		return nil, err
@@ -96,7 +125,7 @@ func (c *Controller) InitiateUploadContentType(ctx context.Context, hash string,
 	if maxParts > 0 && partNumber > 0 && partNumber < maxParts {
 		return nil, fmt.Errorf("too many parts: %d", partNumber)
 	}
-	if info, err := c.StatObject(ctx, c.HashPath(hash)); err == nil {
+	if info, err := c.StatObject(ctx, targetKey); err == nil {
 		return nil, &HashAlreadyExistsError{Object: info}
 	} else if !c.impl.IsNotFound(err) {
 		return nil, err
@@ -110,11 +139,12 @@ func (c *Controller) InitiateUploadContentType(ctx context.Context, hash string,
 		}
 		return &InitiateUploadResult{
 			UploadID: newMultipartUploadID(multipartUploadID{
-				Type: UploadTypePresigned,
-				ID:   "",
-				Key:  key,
-				Size: size,
-				Hash: hash,
+				Type:      UploadTypePresigned,
+				ID:        "",
+				Key:       key,
+				Size:      size,
+				Hash:      hash,
+				TargetKey: targetKey,
 			}),
 			PartSize: partSize,
 			Sign: &s3.AuthSignResult{
@@ -129,7 +159,7 @@ func (c *Controller) InitiateUploadContentType(ctx context.Context, hash string,
 		}, nil
 	} else {
 		// Fragment upload
-		upload, err := c.impl.InitiateMultipartUpload(ctx, c.HashPath(hash), &s3.PutOption{ContentType: contentType})
+		upload, err := c.impl.InitiateMultipartUpload(ctx, targetKey, &s3.PutOption{ContentType: contentType})
 		if err != nil {
 			return nil, err
 		}
@@ -149,11 +179,12 @@ func (c *Controller) InitiateUploadContentType(ctx context.Context, hash string,
 		}
 		return &InitiateUploadResult{
 			UploadID: newMultipartUploadID(multipartUploadID{
-				Type: UploadTypeMultipart,
-				ID:   upload.UploadID,
-				Key:  upload.Key,
-				Size: size,
-				Hash: hash,
+				Type:      UploadTypeMultipart,
+				ID:        upload.UploadID,
+				Key:       upload.Key,
+				Size:      size,
+				Hash:      hash,
+				TargetKey: targetKey,
 			}),
 			PartSize: partSize,
 			Sign:     authSign,
@@ -170,7 +201,11 @@ func (c *Controller) CompleteUpload(ctx context.Context, uploadID string, partHa
 	if md5Sum := md5.Sum([]byte(strings.Join(partHashs, partSeparator))); hex.EncodeToString(md5Sum[:]) != upload.Hash {
 		return nil, errors.New("md5 mismatching")
 	}
-	if info, err := c.StatObject(ctx, c.HashPath(upload.Hash)); err == nil {
+	targetKey := upload.TargetKey
+	if targetKey == "" {
+		targetKey = c.HashPath(upload.Hash)
+	}
+	if info, err := c.StatObject(ctx, targetKey); err == nil {
 		return &UploadResult{
 			Key:  info.Key,
 			Size: info.Size,
@@ -185,7 +220,6 @@ func (c *Controller) CompleteUpload(ctx context.Context, uploadID string, partHa
 			_ = c.impl.DeleteObject(ctx, key)
 		}
 	}()
-	var targetKey string
 	switch upload.Type {
 	case UploadTypeMultipart:
 		parts := make([]s3.Part, len(partHashs))
@@ -200,7 +234,9 @@ func (c *Controller) CompleteUpload(ctx context.Context, uploadID string, partHa
 		if err != nil {
 			return nil, err
 		}
-		targetKey = result.Key
+		if upload.TargetKey == "" {
+			targetKey = result.Key
+		}
 	case UploadTypePresigned:
 		uploadInfo, err := c.StatObject(ctx, upload.Key)
 		if err != nil {
@@ -223,7 +259,7 @@ func (c *Controller) CompleteUpload(ctx context.Context, uploadID string, partHa
 		if copyInfo.ETag != uploadInfo.ETag {
 			return nil, errors.New("[concurrency]copy md5 mismatching")
 		}
-		hashCopyInfo, err := c.impl.CopyObject(ctx, copyInfo.Key, c.HashPath(upload.Hash))
+		hashCopyInfo, err := c.impl.CopyObject(ctx, copyInfo.Key, targetKey)
 		if err != nil {
 			return nil, err
 		}
