@@ -30,12 +30,21 @@ type mongoTx struct {
 	tx     func(context.Context, func(ctx context.Context) error) error
 }
 
+type mongoIsMasterResult struct {
+	SetName string `bson:"setName"`
+	Msg     string `bson:"msg"`
+}
+
+func (r mongoIsMasterResult) supportsTransactions() bool {
+	return r.SetName != "" || r.Msg == "isdbgrid"
+}
+
 func (m *mongoTx) init(ctx context.Context) error {
-	var res map[string]any
+	var res mongoIsMasterResult
 	if err := m.client.Database("admin").RunCommand(ctx, bson.M{"isMaster": 1}).Decode(&res); err != nil {
 		return errs.WrapMsg(err, "check whether mongo is deployed in a cluster")
 	}
-	if _, allowTx := res["setName"]; !allowTx {
+	if !res.supportsTransactions() {
 		return nil // non-clustered transactions are not supported
 	}
 	m.tx = func(fnctx context.Context, fn func(ctx context.Context) error) error {
