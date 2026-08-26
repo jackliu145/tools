@@ -9,6 +9,7 @@ import (
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 	"go.mongodb.org/mongo-driver/mongo/readconcern"
+	"go.mongodb.org/mongo-driver/mongo/writeconcern"
 )
 
 func NewMongoTx(ctx context.Context, client *mongo.Client) (tx.Tx, error) {
@@ -55,7 +56,9 @@ func (m *mongoTx) init(ctx context.Context) error {
 			return errs.WrapMsg(err, "mongodb start session failed")
 		}
 		defer sess.EndSession(fnctx)
-		txOptions := options.Transaction().SetReadConcern(readconcern.Majority())
+		txOptions := options.Transaction().
+			SetReadConcern(readconcern.Majority()).
+			SetWriteConcern(writeconcern.Majority())
 		_, err = sess.WithTransaction(fnctx, func(sessCtx mongo.SessionContext) (any, error) {
 			return nil, fn(sessCtx)
 		}, txOptions)
