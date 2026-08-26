@@ -7,6 +7,8 @@ import (
 	"github.com/openimsdk/tools/errs"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
+	"go.mongodb.org/mongo-driver/mongo/readconcern"
 )
 
 func NewMongoTx(ctx context.Context, client *mongo.Client) (tx.Tx, error) {
@@ -53,9 +55,10 @@ func (m *mongoTx) init(ctx context.Context) error {
 			return errs.WrapMsg(err, "mongodb start session failed")
 		}
 		defer sess.EndSession(fnctx)
+		txOptions := options.Transaction().SetReadConcern(readconcern.Majority())
 		_, err = sess.WithTransaction(fnctx, func(sessCtx mongo.SessionContext) (any, error) {
 			return nil, fn(sessCtx)
-		})
+		}, txOptions)
 		return errs.WrapMsg(err, "mongodb transaction failed")
 	}
 	return nil
